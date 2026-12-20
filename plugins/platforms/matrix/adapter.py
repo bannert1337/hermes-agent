@@ -1904,6 +1904,16 @@ class MatrixAdapter(BasePlatformAdapter):
             await self._handle_media_message(room_id, sender, event_id, event_ts, source_content, relates_to, msgtype)
         elif msgtype in ("m.text", "m.notice"):
             await self._handle_text_message(room_id, sender, event_id, event_ts, source_content, relates_to)
+        # HERMES-LOCAL-PATCH matrix-gallery-msgtype: multi-attachment events (Sable/Filament
+        # ``dm.filament.gallery``) carry their files in ``content.itemtypes[]`` — key on the list,
+        # not the msgtype string, so other clients' gallery variants work too.
+        elif isinstance(source_content.get("itemtypes"), list):
+            await self._handle_gallery_message(room_id, sender, event_id, source_content, relates_to, msgtype)
+        else:
+            # Never drop a user message without a trace: unknown msgtypes used to vanish silently.
+            logger.info(
+                "Matrix: ignoring event %s from %s in %s — unsupported msgtype %r",
+                event_id, sender, room_id, msgtype or "<none>")
 
     async def _resolve_message_context(
         self, room_id: str, sender: str, event_id: str, body: str, source_content: dict,
@@ -2118,6 +2128,77 @@ class MatrixAdapter(BasePlatformAdapter):
         msg_event = await self._build_inbound_event(
             room_id, sender, event_id, body, source_content, relates_to, ctx=ctx, message_type=msg_type,
             media_urls=media_urls, media_types=[media_type] if media_urls else None, media_msgtype=msgtype)
+        if msg_event is not None:
+            await self.handle_message(msg_event)
+
+    # HERMES-LOCAL-PATCH matrix-gallery-msgtype
+    _GALLERY_ITEM_TYPES = ("m.image", "m.audio", "m.video", "m.file")
+    _GALLERY_PLACEHOLDER_RE = re.compile(r"^\[[^\]\n]*:\s*(?:file|image|video|audio)\]$")
+
+    async def _handle_gallery_message(
+        self, room_id: str, sender: str, event_id: str, source_content: dict, relates_to: dict,
+        msgtype: str) -> None:
+        """One event, several attachments (``content.itemtypes[]``). Gate once, download every
+        valid item, and deliver ONE MessageEvent carrying all of them (album semantics), so the
+        agent sees the whole batch in one turn. The body's auto-generated ``[name: file]`` lines
+        are transport noise; anything else in the body is the user's caption."""
+        items = [i for i in source_content.get("itemtypes") or []
+                 if isinstance(i, dict) and i.get("itemtype") in self._GALLERY_ITEM_TYPES]
+        if not items:
+            logger.info("Matrix: ignoring gallery event %s (msgtype %r) — no supported items", event_id, msgtype)
+            return
+        raw_body = source_content.get("body", "") or ""
+        caption = "\n".join(
+            line for line in raw_body.splitlines()
+            if not self._GALLERY_PLACEHOLDER_RE.match(line.strip())).strip()
+        ctx = await self._resolve_message_context(room_id, sender, event_id, caption, source_content, relates_to)
+        if ctx is None:
+            return
+        media_urls: list = []
+        media_types: list = []
+        kinds: list = []
+        for idx, item in enumerate(items):
+            info = item.get("info") if isinstance(item.get("info"), dict) else {}
+            try:
+                size = int(info.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            if size and size > self._max_media_bytes:
+                logger.warning("[Matrix] Skipping oversized gallery item %d of %s (%d > %d bytes)",
+                               idx, event_id, size, self._max_media_bytes)
+                continue
+            enc = item.get("file") if isinstance(item.get("file"), dict) and item["file"].get("url") else None
+            url = str(item.get("url") or (enc or {}).get("url") or "")
+            if not url.startswith("mxc://"):
+                logger.warning("[Matrix] Skipping gallery item %d of %s with non-MXC URL", idx, event_id)
+                continue
+            kind, media_type, is_voice = self._classify_inbound_media(
+                item["itemtype"], info.get("mimetype", ""), item)
+            name = item.get("filename") or item.get("body") or ""
+            path = None
+            try:
+                path = await self._download_and_cache_media(url, event_id, enc, kind, media_type, is_voice, name)
+            except Exception:
+                logger.warning("[Matrix] Failed to cache gallery item %d of %s",
+                               idx, event_id, exc_info=True)
+            if not path and enc is None:
+                path = self._mxc_to_http(url)
+            if path:
+                media_urls.append(path)
+                media_types.append(media_type)
+                kinds.append(kind)
+        logger.info("[Matrix] Gallery event %s: %d of %d items delivered", event_id, len(media_urls), len(items))
+        if not media_urls and not caption:
+            return
+        if kinds and all(k == MessageType.PHOTO for k in kinds):
+            message_type = MessageType.PHOTO
+        elif len(kinds) == 1:
+            message_type = kinds[0]
+        else:
+            message_type = MessageType.DOCUMENT if kinds else MessageType.TEXT
+        msg_event = await self._build_inbound_event(
+            room_id, sender, event_id, caption, source_content, relates_to, ctx=ctx, message_type=message_type,
+            media_urls=media_urls or None, media_types=media_types or None, media_msgtype=msgtype)
         if msg_event is not None:
             await self.handle_message(msg_event)
 
